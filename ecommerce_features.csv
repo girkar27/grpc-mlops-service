@@ -1,0 +1,13 @@
+user:1001:avg_cart_value,450.50
+user:1001:last_category,electronics
+user:1001:is_premium,1
+user:1001:session_clicks,12
+user:1002:avg_cart_value,89.99
+user:1002:last_category,fashion
+user:1002:is_premium,0
+user:1002:session_clicks,55
+item:505:inventory_count,1500
+item:505:flash_sale_active,true
+item:999:popularity_score,0.88
+global:site_traffic_level,high
+global:tax_rate,0.0875

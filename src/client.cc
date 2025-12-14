@@ -1,8 +1,10 @@
 #include <iostream>
+#include <fstream>
+#include <sstream>
 #include <memory>
 #include <string>
 #include <vector>
-
+#include <map>
 #include <grpcpp/grpcpp.h>
 #include "feature_store.grpc.pb.h"
 #include "consistent_hash.h"
@@ -16,6 +18,9 @@ using featurestore::GetFeatureResponse;
 using featurestore::PutFeatureRequest;
 using featurestore::PutFeatureResponse;
 
+// ---------------------------------------------------------
+// 1. gRPC Client Wrapper
+// ---------------------------------------------------------
 class FeatureStoreClient {
 public:
     FeatureStoreClient(std::shared_ptr<Channel> channel)
@@ -34,7 +39,7 @@ public:
         if (status.ok()) {
             return reply.message();
         } else {
-            std::cerr << status.error_code() << ": " << status.error_message() << std::endl;
+            std::cerr << "RPC Error: " << status.error_message() << std::endl;
             return "RPC Failed";
         }
     }
@@ -49,13 +54,8 @@ public:
         Status status = stub_->GetFeature(&context, request, &reply);
 
         if (status.ok()) {
-            if (reply.found()) {
-                return reply.value();
-            } else {
-                return "NOT_FOUND";
-            }
+            return reply.found() ? reply.value() : "NOT_FOUND";
         } else {
-            std::cerr << status.error_code() << ": " << status.error_message() << std::endl;
             return "RPC Failed";
         }
     }
@@ -64,46 +64,123 @@ private:
     std::unique_ptr<FeatureService::Stub> stub_;
 };
 
-int main(int argc, char** argv) {
-    ConsistentHashRouter router;
+// ---------------------------------------------------------
+// 2. Helper Functions
+// ---------------------------------------------------------
+
+// Step A: Load server addresses from a configuration file
+std::vector<std::string> LoadConfig(const std::string& filename) {
+    std::vector<std::string> nodes;
+    std::ifstream file(filename);
+    std::string line;
     
-    std::vector<std::string> nodes = {"localhost:50051", "localhost:50052"};
-    for (const auto& node : nodes) {
-        router.AddNode(node);
-        std::cout << "[Client] Added node to ring: " << node << std::endl;
+    if (!file.is_open()) {
+        std::cerr << "Error: Could not open config file " << filename << std::endl;
+        exit(1);
     }
 
-    // 2. Initialize connection pool (Map of Address -> Client Stub)
-    std::map<std::string, std::shared_ptr<FeatureStoreClient>> clients;
+    while (std::getline(file, line)) {
+        if (!line.empty() && line[0] != '#') { 
+            nodes.push_back(line);
+        }
+    }
+    return nodes;
+}
+
+// Step B: Initialize the consistent hash ring and gRPC connection pool
+void InitializeCluster(const std::vector<std::string>& nodes,
+                       ConsistentHashRouter& router,
+                       std::map<std::string, std::shared_ptr<FeatureStoreClient>>& clients) {
+    
+    std::cout << "--- Initializing Cluster ---" << std::endl;
     for (const auto& node : nodes) {
+        // 1. Add to Hash Ring
+        router.AddNode(node); //
+
+        // 2. Create gRPC Stub
         auto channel = grpc::CreateChannel(node, grpc::InsecureChannelCredentials());
-        clients[node] = std::make_shared<FeatureStoreClient>(channel);
-    }
-
-    // 3. Simulate Operations
-    std::vector<std::pair<std::string, std::string>> data = {
-        {"user:101:avg_clicks", "0.45"},
-        {"user:102:avg_clicks", "0.88"},
-        {"user:103:avg_clicks", "0.12"},
-        {"item:55:popularity", "999"}
-    };
-
-    std::cout << "\n--- Writing Data (Partitioned) ---" << std::endl;
-    for (const auto& kv : data) {
-
-        std::string target_node = router.GetNode(kv.first);
+        clients[node] = std::make_shared<FeatureStoreClient>(channel); //
         
-        std::cout << "Key '" << kv.first << "' -> Hashed to Node: " << target_node << std::endl;
-        
-        clients[target_node]->PutFeature(kv.first, kv.second);
+        std::cout << "[Cluster] Node added: " << node << std::endl;
+    }
+}
+
+// Step C: Read data file and distribute writes across the cluster
+std::vector<std::string> IngestData(const std::string& data_file,
+                                    ConsistentHashRouter& router,
+                                    std::map<std::string, std::shared_ptr<FeatureStoreClient>>& clients) {
+    
+    std::cout << "\n--- Ingesting Data from " << data_file << " ---" << std::endl;
+    std::vector<std::string> processed_keys;
+    std::ifstream feature_stream(data_file);
+
+    if (!feature_stream.is_open()) {
+        std::cerr << "Error: Could not open data file." << std::endl;
+        return processed_keys;
     }
 
-    std::cout << "\n--- Reading Data (Real-time serving) ---" << std::endl;
-    for (const auto& kv : data) {
-        std::string target_node = router.GetNode(kv.first);
-        std::string value = clients[target_node]->GetFeature(kv.first);
-        std::cout << "Get '" << kv.first << "' from " << target_node << ": " << value << std::endl;
+    std::string line;
+    while (std::getline(feature_stream, line)) {
+        if (line.empty() || line[0] == '#') continue;
+
+        std::stringstream ss(line);
+        std::string key, value;
+        
+        ss >> key;
+        std::getline(ss, value); // Reads rest of line
+        if (!value.empty() && value[0] == ' ') value.erase(0, 1); e
+
+        // Core Logic: Hash Key -> Get Node -> Get Client -> RPC
+        std::string target_node = router.GetNode(key);
+        clients[target_node]->PutFeature(key, value); 
+        
+        processed_keys.push_back(key);
+        std::cout << "Write: " << key << " -> " << target_node << std::endl;
     }
+    return processed_keys;
+}
+
+// Step D: Verify data retrieval to ensure consistency
+void VerifyData(const std::vector<std::string>& keys,
+                ConsistentHashRouter& router,
+                std::map<std::string, std::shared_ptr<FeatureStoreClient>>& clients) {
+    
+    std::cout << "\n--- Verifying Data Integrity ---" << std::endl;
+    int success_count = 0;
+
+    for (const auto& key : keys) {
+        std::string target_node = router.GetNode(key);
+        std::string value = clients[target_node]->GetFeature(key); //
+
+        if (value != "NOT_FOUND" && value != "RPC Failed") {
+            success_count++;
+        } else {
+            std::cerr << "Failed to retrieve key: " << key << std::endl;
+        }
+    }
+    std::cout << "Verification Complete: " << success_count << "/" << keys.size() << " keys retrieved successfully." << std::endl;
+}
+
+// ---------------------------------------------------------
+// 3. Main Execution
+// ---------------------------------------------------------
+int main(int argc, char** argv) {
+    // Files
+    std::string config_file = (argc > 1) ? argv[1] : "config.nodes";
+    std::string data_file   = (argc > 2) ? argv[2] : "ecommerce_features.csv";
+
+    // Core Structures
+    ConsistentHashRouter router;
+    std::map<std::string, std::shared_ptr<FeatureStoreClient>> clients;
+
+    // Execution Pipeline
+    std::vector<std::string> nodes = LoadConfig(config_file);
+    
+    InitializeCluster(nodes, router, clients);
+    
+    std::vector<std::string> keys = IngestData(data_file, router, clients);
+    
+    VerifyData(keys, router, clients);
 
     return 0;
 }
